@@ -15,19 +15,21 @@ from websockets.exceptions import ConnectionClosed
 
 VR_URL = "http://127.0.0.1:4532/talk"
 WS_URL = "wss://ws-api.wolfx.jp/jma_eew"
+# /all_eew に接続する場合も、読み上げ対象のメッセージ種別を指定する。
+WS_MESSAGE_TYPE = "jma_eew"
 
-USER_AGENT = "jma2vr/2.1"
+USER_AGENT = "jma2vr/2.2"
 
-# WebSocket 断线后等待多久重连
+# WebSocket 切断後、再接続までの待機時間（秒）
 RECONNECT_DELAY = 3
 
-# SimpleVoiceroid2Proxy 暂时不可用时的重试间隔
+# SimpleVoiceroid2Proxy への送信に失敗した際の再試行間隔（秒）
 VOICE_RETRY_DELAY = 3
 
-# 保存最近多少个 EventID + Serial，防止重连/query 造成重复处理
+# 重複判定のために記録する報文の最大件数
 SEEN_REPORT_LIMIT = 2048
 
-# 保存最近多少个不同地震事件的朗读文本
+# 読み上げ文を保持する地震イベント数の上限
 EVENT_TEXT_CACHE_LIMIT = 256
 
 
@@ -35,32 +37,18 @@ EVENT_TEXT_CACHE_LIMIT = 256
 # Runtime state
 # ============================================================
 
-# 等待发送给 SimpleVoiceroid2Proxy 的文本
 voice_queue = asyncio.Queue()
 
-# requests 连接复用
+# SimpleVoiceroid2Proxy への HTTP 接続を再利用する。
 http_session = requests.Session()
 
-# 已经处理过的 EventID + Serial
+# 処理済みの (EventID, Serial) を記録し、上限を超えた分は古い順に削除する。
 seen_reports = set()
 seen_report_order = deque()
 
-# 每个地震事件最后一次加入朗读队列的文本
-#
-# 用于实现：
-#
-# 第3报:
-#   宮城県沖 / M5.2 / 最大震度4
-#
-# 第4报:
-#   宮城県沖 / M5.2 / 最大震度4
-#
-# → 第4报不重复朗读
-#
-# 但另一个 EventID 即使内容碰巧完全相同，仍然正常朗读。
+# イベントごとに読み上げ文を記録し、内容が同じ後続報の読み上げを省く。
 last_text_by_event = OrderedDict()
 
-# 是否已经取得过启动时的当前 EEW
 initialized = False
 
 
@@ -74,14 +62,7 @@ def log(message):
 
 
 def mark_report_seen(event_id, serial):
-    """
-    使用 EventID + Serial 判断同一份 EEW 报文是否已经处理。
-
-    主要防止：
-      - WebSocket 重复推送
-      - 断线重连后的 query_jmaeew
-      - 网络异常情况下收到同一报多次
-    """
+    """照会結果とプッシュ配信の重複を EventID と Serial の組で判定する。"""
 
     report_id = (event_id, serial)
 
@@ -91,7 +72,6 @@ def mark_report_seen(event_id, serial):
     seen_reports.add(report_id)
     seen_report_order.append(report_id)
 
-    # 防止集合无限增长
     while len(seen_report_order) > SEEN_REPORT_LIMIT:
         old_report = seen_report_order.popleft()
         seen_reports.discard(old_report)
@@ -100,9 +80,7 @@ def mark_report_seen(event_id, serial):
 
 
 def get_last_event_text(event_id):
-    """
-    取得该 EventID 上一次准备朗读的文本。
-    """
+    """イベントの読み上げ文を取得し、キャッシュの参照順を更新する。"""
 
     text = last_text_by_event.get(event_id)
 
@@ -113,14 +91,11 @@ def get_last_event_text(event_id):
 
 
 def set_last_event_text(event_id, text):
-    """
-    保存该 EventID 最新一次准备朗读的文本。
-    """
+    """イベントの読み上げ文を保存し、上限を超えた分は最も長く使われていない項目から削除する。"""
 
     last_text_by_event[event_id] = text
     last_text_by_event.move_to_end(event_id)
 
-    # 防止长时间运行后缓存无限增长
     while len(last_text_by_event) > EVENT_TEXT_CACHE_LIMIT:
         last_text_by_event.popitem(last=False)
 
@@ -131,19 +106,7 @@ def set_last_event_text(event_id, text):
 
 
 def build_voice_text(data):
-    """
-    根据 Wolfx JMA EEW JSON 生成实际交给 VOICEROID2 的文本。
-
-    注意：
-    不把 Serial 放进朗读文本。
-
-    这样即使：
-        第3报 → M5.2 / 震度4
-        第4报 → M5.2 / 震度4
-
-    两次真正需要朗读的文本仍完全相同，
-    可以识别并跳过第4报。
-    """
+    """報番号が変わっても、読み上げる内容が同じなら同じ文を返す。"""
 
     if data.get("isCancel"):
         return "緊急地震速報は取り消されました。"
@@ -165,19 +128,10 @@ def build_voice_text(data):
 
 
 def post_talk(text):
-    """
-    同步 HTTP POST。
+    """読み上げ文の先頭に <interrupt_disable> を付けて同期 POST する。
 
-    每一条文本前都加入 <interrupt_disable>。
-
-    SimpleVoiceroid2Proxy 会：
-      1. 先解析 <interrupt_disable>
-      2. interrupt = false
-      3. 从真正文本中删除该命令
-      4. 将实际文本写入内部朗读队列
-
-    因此即使 SimpleVoiceroid2Proxy 曾经重启，
-    每次提交 EEW 时也都会重新确保 interrupt 已关闭。
+    プロキシは割り込みを無効にし、タグを取り除いた読み上げ文をキューに入れる。
+    毎回タグを付けることで、プロキシの再起動後も読み上げの割り込みを防ぐ。
     """
 
     response = http_session.post(
@@ -188,18 +142,9 @@ def post_talk(text):
 
 
 async def voice_worker():
-    """
-    Python 侧的可靠发送队列。
+    """受信順に読み上げ文を送信し、失敗した場合は同じ項目を再試行する。
 
-    它不需要等待 VOICEROID2 实际朗读完成。
-
-    SimpleVoiceroid2Proxy 自己拥有内部 FIFO 队列，
-    interrupt=false 时会等待上一条语音真正结束后
-    再开始下一条。
-
-    Python 这一层主要用于：
-      - 保持收到 EEW 的先后顺序
-      - SimpleVoiceroid2Proxy 临时故障时不直接丢报
+    プロキシ側の FIFO キューへの登録が済み次第、次の項目の送信に進む。
     """
 
     while True:
@@ -228,7 +173,7 @@ async def voice_worker():
 
 
 # ============================================================
-# JMA EEW processing
+# EEW processing
 # ============================================================
 
 
@@ -239,73 +184,37 @@ async def process_eew(data):
     serial = data.get("Serial")
 
     if event_id is None:
-        log("Invalid JMA EEW: EventID missing")
+        log("Invalid EEW: EventID missing")
         return
 
     if serial is None:
-        log(f"Invalid JMA EEW: Serial missing " f"(EventID={event_id})")
+        log(f"Invalid EEW: Serial missing (EventID={event_id})")
         return
-
-    # --------------------------------------------------------
-    # 1. 同一个 EventID + Serial 不处理第二次
-    # --------------------------------------------------------
 
     if not mark_report_seen(event_id, serial):
-        log(f"Duplicate report ignored: " f"EventID={event_id}, Serial={serial}")
+        log(f"Duplicate report ignored: EventID={event_id}, Serial={serial}")
         return
-
-    # --------------------------------------------------------
-    # 2. 构造实际朗读文本
-    # --------------------------------------------------------
 
     text = build_voice_text(data)
 
-    # --------------------------------------------------------
-    # 3. 启动时的当前最新 EEW 不朗读
-    #
-    # 与原脚本：
-    #
-    # first = True
-    #
-    # 的行为保持一致。
-    #
-    # WebSocket 建立后发送 query_jmaeew，
-    # 得到当前已经存在的最新报，仅作为初始状态。
-    # --------------------------------------------------------
-
+    # 最初の有効な報文は初期化にだけ使い、再接続後も状態を引き継ぐ。
     if not initialized:
         initialized = True
-
         set_last_event_text(event_id, text)
-
-        log(f"Initial EEW skipped: " f"EventID={event_id}, Serial={serial}")
-
+        log(f"Initial EEW skipped: EventID={event_id}, Serial={serial}")
         return
 
-    # --------------------------------------------------------
-    # 4. 同一地震事件中，朗读内容完全相同则跳过
-    # --------------------------------------------------------
-
-    previous_text = get_last_event_text(event_id)
-
-    if previous_text == text:
-        log(f"EEW skipped (same voice text): " f"EventID={event_id}, Serial={serial}")
-
+    if get_last_event_text(event_id) == text:
+        log(f"EEW skipped (same voice text): EventID={event_id}, Serial={serial}")
         return
 
-    # 从这一刻开始认为该文本已经进入朗读流程
     set_last_event_text(event_id, text)
 
-    # --------------------------------------------------------
-    # 5. 加入语音队列
-    # --------------------------------------------------------
-
     if data.get("isCancel"):
-        log(f"JMA EEW cancellation received: " f"EventID={event_id}, Serial={serial}")
-
+        log(f"EEW cancellation received: EventID={event_id}, Serial={serial}")
     else:
         log(
-            f"JMA EEW received: "
+            "EEW received: "
             f"EventID={event_id}, "
             f"Serial={serial}, "
             f"Hypocenter={data.get('Hypocenter')}, "
@@ -322,111 +231,43 @@ async def process_eew(data):
 
 
 async def websocket_client():
-    """
-    Wolfx JMA EEW WebSocket client。
-    """
-
     while True:
         try:
             async with connect(
                 WS_URL,
                 user_agent_header=USER_AGENT,
-                # WebSocket 协议层 Ping/Pong。
-                #
-                # 与 Wolfx JSON heartbeat → "ping"
-                # 是不同的两层机制。
+                # WebSocket プロトコル層の Ping/Pong
                 ping_interval=30,
                 ping_timeout=10,
                 open_timeout=10,
                 close_timeout=10,
-                # EEW JSON 很小，1 MiB 足够
                 max_size=1024 * 1024,
             ) as websocket:
-
                 log("WebSocket connected")
-
-                # 获取当前最新 JMA EEW。
-                #
-                # 首次启动：
-                #   仅用于初始化，不朗读。
-                #
-                # 断线重连：
-                #   用于尽可能补回断线期间最新的一报。
-                await websocket.send("query_jmaeew")
+                # 接続のたびに最新報を照会し、初期化や切断中に取りこぼした更新の取得に使う。
+                await websocket.send(f"query_{WS_MESSAGE_TYPE}")
 
                 async for message in websocket:
-
-                    # ------------------------------------------------
-                    # WebSocket Text message
-                    # ------------------------------------------------
-
-                    if isinstance(message, bytes):
-                        try:
-                            message = message.decode("utf-8")
-
-                        except UnicodeDecodeError:
-                            log("Invalid binary WebSocket message")
-                            continue
-
-                    # ------------------------------------------------
-                    # JSON parsing
-                    # ------------------------------------------------
-
                     try:
                         data = json.loads(message)
-
-                    except json.JSONDecodeError:
-                        log(f"Invalid JSON received: " f"{message!r}")
+                    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                        log(f"Invalid WebSocket JSON: {e}")
                         continue
 
                     if not isinstance(data, dict):
-                        log(f"Unexpected WebSocket JSON: " f"{data!r}")
                         continue
 
                     message_type = data.get("type")
-
-                    # ------------------------------------------------
-                    # Wolfx application-level heartbeat
-                    # ------------------------------------------------
-
                     if message_type == "heartbeat":
-                        try:
-                            await websocket.send("ping")
-
-                        except ConnectionClosed:
-                            raise
-
-                        continue
-
-                    # ------------------------------------------------
-                    # Wolfx Pong
-                    # ------------------------------------------------
-
-                    if message_type == "pong":
-                        continue
-
-                    # ------------------------------------------------
-                    # JMA EEW
-                    # ------------------------------------------------
-
-                    if message_type == "jma_eew":
+                        await websocket.send("ping")
+                    elif message_type == WS_MESSAGE_TYPE:
                         await process_eew(data)
-                        continue
-
-                    # ------------------------------------------------
-                    # Unknown message
-                    # ------------------------------------------------
-
-                    log(f"Unknown WebSocket message type: " f"{message_type!r}")
-
-        except asyncio.CancelledError:
-            raise
 
         except ConnectionClosed as e:
             log(f"WebSocket disconnected: {e}")
 
         except Exception as e:
-            log(f"WebSocket Error: " f"{type(e).__name__}: {e}")
+            log(f"WebSocket Error: {type(e).__name__}: {e}")
 
         log(f"Reconnect in {RECONNECT_DELAY}s...")
 
@@ -441,7 +282,6 @@ async def websocket_client():
 async def main():
     log("jma2vr starting")
 
-    # Python -> SimpleVoiceroid2Proxy 队列处理器
     voice_task = asyncio.create_task(voice_worker())
 
     try:
